@@ -54,8 +54,9 @@ class ChannelPointerLock extends PointerLockPlatform {
 
   @override
   Future<Offset> pointerPositionOnScreen() async {
-    final list =
-        await methodChannel.invokeListMethod<double>('pointerPositionOnScreen');
+    final list = await methodChannel.invokeListMethod<double>(
+      'pointerPositionOnScreen',
+    );
     return _convertListToOffset(list);
   }
 
@@ -190,10 +191,47 @@ class ChannelPointerLock extends PointerLockPlatform {
       // when doing locking the pointer via CGAssociateMouseAndMouseCursorPosition(0), the absolute coordinates don't
       // change anymore.
       return _createRawStreamNative(unlockOnPointerUp: unlockOnPointerUp);
+    } else if (defaultTargetPlatform == TargetPlatform.linux) {
+      return _createRawStreamLinux(unlockOnPointerUp: unlockOnPointerUp);
     } else {
-      // On Linux, we are fine with Dart-controlled streams.
       return _createRawStreamDart(unlockOnPointerUp: unlockOnPointerUp);
     }
+  }
+
+  /// Creates a stream on Linux, using native Wayland relative pointer events
+  /// when available and the existing Dart-controlled stream otherwise.
+  Stream<PointerLockMoveEvent> _createRawStreamLinux({
+    required bool unlockOnPointerUp,
+  }) {
+    final controller = StreamController<PointerLockMoveEvent>();
+    StreamSubscription<PointerLockMoveEvent>? rawStreamSubscription;
+
+    controller.onListen = () async {
+      final useNativeSession =
+          await methodChannel.invokeMethod<bool>('linuxUseNativeSession') ??
+          false;
+
+      if (controller.isClosed) {
+        return;
+      }
+
+      final rawStream = useNativeSession
+          ? _createRawStreamNative(unlockOnPointerUp: unlockOnPointerUp)
+          : _createRawStreamDart(unlockOnPointerUp: unlockOnPointerUp);
+
+      rawStreamSubscription = rawStream.listen(
+        controller.add,
+        cancelOnError: false,
+        onError: controller.addError,
+        onDone: () => controller.close(),
+      );
+    };
+
+    controller.onCancel = () async {
+      await rawStreamSubscription?.cancel();
+    };
+
+    return controller.stream;
   }
 
   /// Creates a Stream that is driven by the native code.
@@ -236,8 +274,9 @@ class ChannelPointerLock extends PointerLockPlatform {
   }
 
   Future<Offset> _lastPointerDelta() async {
-    final list =
-        await methodChannel.invokeListMethod<double>('lastPointerDelta');
+    final list = await methodChannel.invokeListMethod<double>(
+      'lastPointerDelta',
+    );
     return _convertListToOffset(list);
   }
 }
