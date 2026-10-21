@@ -27,6 +27,9 @@ class PointerLock {
     return PointerLockPlatform.instance.ensureInitialized();
   }
 
+  /// Whether this platform exposes pointer locking. Requests can still fail.
+  bool get isSupported => PointerLockPlatform.instance.isSupported;
+
   /// Returns whether pointer up or down events are reliably emitted while the pointer is locked, given the current
   /// platform and passed mode.
   bool reportsPointerUpDownEventsReliably({
@@ -50,15 +53,20 @@ class PointerLock {
   /// If you set `unlockOnPointerUp` to `true`, the stream will end naturally when any pointer button is released.
   /// `onDone` is triggered and the pointer unlocks. Pointer up and down events will not be emitted while the
   /// pointer is locked.
+  ///
+  /// [onLock] signals when movement should be read from this stream instead
+  /// of Flutter pointer events. Web waits for the browser to confirm lock.
   Stream<PointerLockMoveEvent> createSession({
     PointerLockWindowsMode windowsMode = PointerLockWindowsMode.capture,
     PointerLockCursor cursor = PointerLockCursor.hidden,
     bool unlockOnPointerUp = false,
+    void Function()? onLock,
   }) {
     return PointerLockPlatform.instance.createSession(
       windowsMode: windowsMode,
       cursor: cursor,
       unlockOnPointerUp: unlockOnPointerUp,
+      onLock: onLock,
     );
   }
 

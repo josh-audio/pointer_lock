@@ -26,6 +26,8 @@ abstract class PointerLockPlatform extends PlatformInterface {
     _instance = instance;
   }
 
+  bool get isSupported => true;
+
   Future<void> ensureInitialized() {
     throw UnimplementedError('ensureInitialized() has not been implemented.');
   }
@@ -34,6 +36,7 @@ abstract class PointerLockPlatform extends PlatformInterface {
     required PointerLockWindowsMode windowsMode,
     required PointerLockCursor cursor,
     required bool unlockOnPointerUp,
+    void Function()? onLock,
   }) {
     throw UnimplementedError('createSession() has not been implemented.');
   }

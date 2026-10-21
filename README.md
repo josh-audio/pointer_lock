@@ -29,6 +29,16 @@ it. This is useful for widgets such as knobs, drag fields and zoom controls.
 This use case is so popular that we have a dedicated widget for it: `PointerLockDragArea`. 
 See [drag_example.dart](example/lib/drag_example.dart) to learn more.
 
+Touch and pen input use ordinary relative dragging without requesting pointer
+lock. Mouse drags fall back to the same behavior if locking is unavailable or
+denied. Set `usePointerLock: false` to always use ordinary dragging. The fallback
+keeps the cursor visible and is bounded by the screen edges.
+
+The widget's `onLock` and `onUnlock` callbacks mark the start and end of an
+accepted drag, including fallback drags. `onUnlock` details include `canceled`
+for pointer cancellation or application focus loss. The lower-level stream API's
+`onLock` callback reports acquisition separately from drag start.
+
 If the widget is too restrictive for you, use the stream approach below. The widget itself
 is just a convenience. It also uses the stream under the hood.
 

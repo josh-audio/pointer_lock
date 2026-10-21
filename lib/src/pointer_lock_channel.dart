@@ -17,6 +17,16 @@ class ChannelPointerLock extends PointerLockPlatform {
   final sessionEventChannel = const EventChannel('pointer_lock_session');
 
   var _initialized = false;
+  Future<void> _sessionCleanup = Future.value();
+
+  @override
+  bool get isSupported => switch (defaultTargetPlatform) {
+        TargetPlatform.windows ||
+        TargetPlatform.macOS ||
+        TargetPlatform.linux =>
+          true,
+        _ => false,
+      };
 
   @override
   Future<void> ensureInitialized() async {
@@ -32,12 +42,14 @@ class ChannelPointerLock extends PointerLockPlatform {
     required PointerLockWindowsMode windowsMode,
     required PointerLockCursor cursor,
     required bool unlockOnPointerUp,
+    void Function()? onLock,
   }) {
     return _decorateRawStream(
       cursor: cursor,
       rawStream: _createRawStream(
         windowsMode: windowsMode,
         unlockOnPointerUp: unlockOnPointerUp,
+        onLock: onLock,
       ),
     );
   }
@@ -67,27 +79,44 @@ class ChannelPointerLock extends PointerLockPlatform {
   }) {
     final controller = StreamController<PointerLockMoveEvent>();
     StreamSubscription<PointerLockMoveEvent>? rawStreamSubscription;
-    controller.onListen = () async {
-      if (cursor == PointerLockCursor.hidden) {
-        await _hidePointer();
-      }
-      // Reacting to onDone is not necessary because the raw stream is infinite
-      rawStreamSubscription = rawStream.listen(
-        controller.add,
-        cancelOnError: false,
-        onError: (Object error) => controller.addError(error),
-        // This will only be called if the raw stream was created with unlockOnPointerUp (automatic unlocking)
-        onDone: () => controller.close(),
-      );
+    Future<void>? starting;
+    var canceled = false;
+    var hidden = false;
+
+    controller.onListen = () {
+      final previousCleanup = _sessionCleanup;
+      starting = () async {
+        try {
+          // A quick second drag must wait for the previous native unlock and
+          // cursor restoration, including cancellation during startup.
+          await previousCleanup;
+          if (canceled) return;
+          if (cursor == PointerLockCursor.hidden) {
+            await _hidePointer();
+            hidden = true;
+          }
+          if (canceled) return;
+          rawStreamSubscription = rawStream.listen(
+            controller.add,
+            onError: controller.addError,
+            onDone: () => controller.close(),
+          );
+        } catch (error, stack) {
+          if (!canceled) {
+            controller.addError(error, stack);
+            unawaited(controller.close());
+          }
+        }
+      }();
     };
-    controller.onCancel = () async {
-      await rawStreamSubscription?.cancel();
+    controller.onCancel = () {
+      canceled = true;
+      return _sessionCleanup = () async {
+        await starting;
+        await rawStreamSubscription?.cancel();
+        if (hidden) await _showPointer();
+      }();
     };
-    controller.done.whenComplete(() async {
-      if (cursor == PointerLockCursor.hidden) {
-        await _showPointer();
-      }
-    });
     return controller.stream;
   }
 
@@ -96,93 +125,121 @@ class ChannelPointerLock extends PointerLockPlatform {
   /// Also calls necessary platform methods for locking and unlocking the pointer.
   Stream<PointerLockMoveEvent> _createRawStreamDart({
     required bool unlockOnPointerUp,
+    void Function()? onLock,
   }) {
-    final previousCallback = PlatformDispatcher.instance.onPointerDataPacket!;
+    late final void Function(PointerDataPacket) previousCallback;
+    Future<void>? starting;
     final controller = StreamController<PointerLockMoveEvent>();
-    controller.onListen = () async {
-      await _subscribeToRawInputData();
-      await _lockPointer();
-      PlatformDispatcher.instance.onPointerDataPacket = (packet) async {
-        var unlock = false;
-        var containsMotionEvents = false;
-        // Inspect events in packet, maybe filtering out some of them so that they are not forwarded to the
-        // Flutter widgets.
-        packet.data.retainWhere((data) {
-          switch (data.change) {
-            case PointerChange.up:
-              if (unlockOnPointerUp) {
-                if (unlock) {
-                  // A previous pointer-up event in the same packet triggered an unlock. Forward this one.
+    var canceled = false;
+    var locked = false;
+    controller.onListen = () {
+      starting = () async {
+        try {
+          await _subscribeToRawInputData();
+          if (canceled) return;
+          await _lockPointer();
+          if (canceled) {
+            await _unlockPointer();
+            return;
+          }
+          locked = true;
+          previousCallback = PlatformDispatcher.instance.onPointerDataPacket!;
+          PlatformDispatcher.instance.onPointerDataPacket = (packet) async {
+            var unlock = false;
+            var containsMotionEvents = false;
+            // Inspect events in packet, maybe filtering out some of them so that they are not forwarded to the
+            // Flutter widgets.
+            packet.data.retainWhere((data) {
+              switch (data.change) {
+                case PointerChange.up:
+                  if (unlockOnPointerUp) {
+                    if (unlock) {
+                      // A previous pointer-up event in the same packet triggered an unlock. Forward this one.
+                      return true;
+                    } else {
+                      // This is the event which unlocks the pointer!
+                      unlock = true;
+                      return false;
+                    }
+                  } else {
+                    // Without automatic unlocking, we should always forward pointer-up events!
+                    return true;
+                  }
+                case PointerChange.down:
+                  // Forward if there's no automatic unlocking or if a previous pointer-up event already triggered an unlock.
+                  return !unlockOnPointerUp || unlock;
+                case PointerChange.move:
+                case PointerChange.hover:
+                  if (data.signalKind == null ||
+                      data.signalKind == PointerSignalKind.none) {
+                    // Normal motion event
+                    containsMotionEvents = true;
+                    // Forward only if a previous pointer-up event in the same packet triggered an unlock.
+                    // Emitting motion events while the pointer is locked is undesired. It would lead to
+                    // hover effects being triggered.
+                    return unlock;
+                  } else {
+                    // Signal (e.g. scroll wheel)
+                    return true;
+                  }
+                // Forward all other events
+                default:
                   return true;
-                } else {
-                  // This is the event which unlocks the pointer!
-                  unlock = true;
-                  return false;
-                }
-              } else {
-                // Without automatic unlocking, we should always forward pointer-up events!
-                return true;
               }
-            case PointerChange.down:
-              // Forward if there's no automatic unlocking or if a previous pointer-up event already triggered an unlock.
-              return !unlockOnPointerUp || unlock;
-            case PointerChange.move:
-            case PointerChange.hover:
-              if (data.signalKind == null ||
-                  data.signalKind == PointerSignalKind.none) {
-                // Normal motion event
-                containsMotionEvents = true;
-                // Forward only if a previous pointer-up event in the same packet triggered an unlock.
-                // Emitting motion events while the pointer is locked is undesired. It would lead to
-                // hover effects being triggered.
-                return unlock;
-              } else {
-                // Signal (e.g. scroll wheel)
-                return true;
+            });
+            // Maybe unlock
+            if (unlock) {
+              // It's important to await here, otherwise it could happen that order of
+              // forwarded packets changes (this forwarded package overtaking a previous
+              // forwarded package). The method channel should nicely serialize everything.
+              await controller.close();
+            }
+            // Maybe emit move event
+            if (containsMotionEvents) {
+              final delta = await _lastPointerDelta();
+              if (!canceled && !controller.isClosed) {
+                final event = PointerLockMoveEvent(delta: delta);
+                controller.add(event);
               }
-            // Forward all other events
-            default:
-              return true;
-          }
-        });
-        // Maybe unlock
-        if (unlock) {
-          // It's important to await here, otherwise it could happen that order of
-          // forwarded packets changes (this forwarded package overtaking a previous
-          // forwarded package). The method channel should nicely serialize everything.
-          await controller.close();
-        }
-        // Maybe emit move event
-        if (containsMotionEvents) {
-          final delta = await _lastPointerDelta();
-          if (!controller.isClosed) {
-            final event = PointerLockMoveEvent(delta: delta);
-            controller.add(event);
+            }
+            previousCallback(packet);
+          };
+          onLock?.call();
+        } catch (error, stack) {
+          if (!canceled) {
+            controller.addError(error, stack);
+            unawaited(controller.close());
           }
         }
-        previousCallback(packet);
-      };
+      }();
     };
-    controller.done.whenComplete(() async {
-      PlatformDispatcher.instance.onPointerDataPacket = previousCallback;
-      await _unlockPointer();
-    });
+    controller.onCancel = () async {
+      canceled = true;
+      await starting;
+      if (locked) {
+        PlatformDispatcher.instance.onPointerDataPacket = previousCallback;
+        await _unlockPointer();
+      }
+    };
     return controller.stream;
   }
 
   Stream<PointerLockMoveEvent> _createRawStream({
     required PointerLockWindowsMode windowsMode,
     required bool unlockOnPointerUp,
+    void Function()? onLock,
   }) {
     if (defaultTargetPlatform == TargetPlatform.windows) {
       switch (windowsMode) {
         case PointerLockWindowsMode.capture:
           // Capture mode needs to be controlled from the native code because the Flutter Engine doesn't receive mouse
           // events anymore while we are capturing them.
-          return _createRawStreamNative(unlockOnPointerUp: unlockOnPointerUp);
+          return _createRawStreamNative(
+              unlockOnPointerUp: unlockOnPointerUp, onLock: onLock);
         case PointerLockWindowsMode.clip:
           // In clip mode, the Flutter Engine still receives mouse events, so we can control the stream from Dart.
-          return _createRawStreamDart(unlockOnPointerUp: unlockOnPointerUp);
+          return _createRawStreamDart(
+              unlockOnPointerUp: unlockOnPointerUp, onLock: onLock);
       }
     } else if (defaultTargetPlatform == TargetPlatform.macOS) {
       // On macOS, we need to put the native code in control, otherwise we would only receive deltas while a mouse
@@ -190,11 +247,14 @@ class ChannelPointerLock extends PointerLockPlatform {
       // events. The Flutter Engine forwards mouse-move events to Dart only if the pointer coordinates change. But
       // when doing locking the pointer via CGAssociateMouseAndMouseCursorPosition(0), the absolute coordinates don't
       // change anymore.
-      return _createRawStreamNative(unlockOnPointerUp: unlockOnPointerUp);
+      return _createRawStreamNative(
+          unlockOnPointerUp: unlockOnPointerUp, onLock: onLock);
     } else if (defaultTargetPlatform == TargetPlatform.linux) {
-      return _createRawStreamLinux(unlockOnPointerUp: unlockOnPointerUp);
+      return _createRawStreamLinux(
+          unlockOnPointerUp: unlockOnPointerUp, onLock: onLock);
     } else {
-      return _createRawStreamDart(unlockOnPointerUp: unlockOnPointerUp);
+      return _createRawStreamDart(
+          unlockOnPointerUp: unlockOnPointerUp, onLock: onLock);
     }
   }
 
@@ -202,32 +262,44 @@ class ChannelPointerLock extends PointerLockPlatform {
   /// when available and the existing Dart-controlled stream otherwise.
   Stream<PointerLockMoveEvent> _createRawStreamLinux({
     required bool unlockOnPointerUp,
+    void Function()? onLock,
   }) {
     final controller = StreamController<PointerLockMoveEvent>();
     StreamSubscription<PointerLockMoveEvent>? rawStreamSubscription;
 
+    var canceled = false;
     controller.onListen = () async {
-      final useNativeSession =
-          await methodChannel.invokeMethod<bool>('linuxUseNativeSession') ??
-          false;
+      try {
+        final useNativeSession =
+            await methodChannel.invokeMethod<bool>('linuxUseNativeSession') ??
+                false;
 
-      if (controller.isClosed) {
-        return;
+        if (canceled) {
+          return;
+        }
+
+        final rawStream = useNativeSession
+            ? _createRawStreamNative(
+                unlockOnPointerUp: unlockOnPointerUp, onLock: onLock)
+            : _createRawStreamDart(
+                unlockOnPointerUp: unlockOnPointerUp, onLock: onLock);
+
+        rawStreamSubscription = rawStream.listen(
+          controller.add,
+          cancelOnError: false,
+          onError: controller.addError,
+          onDone: () => controller.close(),
+        );
+      } catch (error, stack) {
+        if (!canceled) {
+          controller.addError(error, stack);
+          unawaited(controller.close());
+        }
       }
-
-      final rawStream = useNativeSession
-          ? _createRawStreamNative(unlockOnPointerUp: unlockOnPointerUp)
-          : _createRawStreamDart(unlockOnPointerUp: unlockOnPointerUp);
-
-      rawStreamSubscription = rawStream.listen(
-        controller.add,
-        cancelOnError: false,
-        onError: controller.addError,
-        onDone: () => controller.close(),
-      );
     };
 
     controller.onCancel = () async {
+      canceled = true;
       await rawStreamSubscription?.cancel();
     };
 
@@ -237,6 +309,7 @@ class ChannelPointerLock extends PointerLockPlatform {
   /// Creates a Stream that is driven by the native code.
   Stream<PointerLockMoveEvent> _createRawStreamNative({
     required bool unlockOnPointerUp,
+    void Function()? onLock,
   }) {
     Offset convertEventToOffset(dynamic event) {
       if (event == null || event is! Float64List || event.length < 2) {
@@ -245,9 +318,52 @@ class ChannelPointerLock extends PointerLockPlatform {
       return Offset(event[0], event[1]);
     }
 
-    return sessionEventChannel
-        .receiveBroadcastStream(unlockOnPointerUp)
-        .map((evt) => PointerLockMoveEvent(delta: convertEventToOffset(evt)));
+    final controller = StreamController<PointerLockMoveEvent>();
+    final messenger = sessionEventChannel.binaryMessenger;
+    final channel = MethodChannel(
+        sessionEventChannel.name, sessionEventChannel.codec, messenger);
+    var canceled = false;
+    var listening = false;
+    Future<void>? starting;
+
+    controller.onListen = () {
+      messenger.setMessageHandler(sessionEventChannel.name, (message) async {
+        if (canceled) return null;
+        if (message == null) {
+          unawaited(controller.close());
+        } else {
+          try {
+            final event = sessionEventChannel.codec.decodeEnvelope(message);
+            controller
+                .add(PointerLockMoveEvent(delta: convertEventToOffset(event)));
+          } catch (error, stack) {
+            controller.addError(error, stack);
+          }
+        }
+        return null;
+      });
+      starting = () async {
+        try {
+          // EventChannel.receiveBroadcastStream reports activation failures to
+          // FlutterError instead of its stream. Surface them here for fallback.
+          await channel.invokeMethod<void>('listen', unlockOnPointerUp);
+          listening = true;
+          if (!canceled) onLock?.call();
+        } catch (error, stack) {
+          if (!canceled) {
+            controller.addError(error, stack);
+            unawaited(controller.close());
+          }
+        }
+      }();
+    };
+    controller.onCancel = () async {
+      canceled = true;
+      await starting;
+      messenger.setMessageHandler(sessionEventChannel.name, null);
+      if (listening) await channel.invokeMethod<void>('cancel');
+    };
+    return controller.stream;
   }
 
   Future<void> _lockPointer() {

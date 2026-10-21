@@ -1,65 +1,49 @@
 import 'dart:async';
+import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'dart:ui';
+
 import 'package:flutter_web_plugins/flutter_web_plugins.dart';
 import 'package:web/web.dart' as web;
 
-import '../../src/pointer_lock.dart';
-import '../../src/pointer_lock_platform_interface.dart';
+import 'pointer_lock.dart';
+import 'pointer_lock_platform_interface.dart';
 
 class _GlobalPointerHandlers {
-  final StreamController<web.PointerEvent> _pointerMoveController =
-      StreamController<web.PointerEvent>.broadcast();
-  final StreamController<web.PointerEvent> _pointerUpController =
-      StreamController<web.PointerEvent>.broadcast();
+  final _moves = StreamController<web.PointerEvent>.broadcast(sync: true);
+  final _ups = StreamController<web.PointerEvent>.broadcast(sync: true);
 
-  Stream<web.PointerEvent> get onPointerMove => _pointerMoveController.stream;
-  Stream<web.PointerEvent> get onPointerUp => _pointerUpController.stream;
-
-  /// Sets up global pointer event handlers to manage pointer movement after
-  /// lock.
-  ///
-  /// Firefox (and like Safari) require that move and up events are already
-  /// subscribed before pointer lock is requested, otherwise they won't be
-  /// delivered until a new pointer down event occurs. This class enables the
-  /// code below to attach a listener to an event stream from a subscription
-  /// that is already active when pointer lock is requested.
+  // Firefox requires listeners to exist before the lock request.
   _GlobalPointerHandlers._() {
-    final document = web.document;
-
     const web.EventStreamProvider<web.PointerEvent>('pointermove')
-        .forTarget(document.body)
-        .listen((event) {
-      _pointerMoveController.add(event);
-    });
-
+        .forTarget(web.document.body)
+        .listen(_moves.add);
     const web.EventStreamProvider<web.PointerEvent>('pointerup')
-        .forTarget(document.body)
-        .listen((event) {
-      _pointerUpController.add(event);
-    });
+        .forTarget(web.document.body)
+        .listen(_ups.add);
   }
 
-  static late final _GlobalPointerHandlers instance;
-  static void initialize() {
-    instance = _GlobalPointerHandlers._();
-  }
+  static final instance = _GlobalPointerHandlers._();
 }
 
-/// A web implementation of the PointerLockPlatform of the PointerLock plugin.
 class PointerLockWeb extends PointerLockPlatform {
-  /// Registers this class as the default instance of [PointerLockPlatform].
   static void registerWith(Registrar registrar) {
     PointerLockPlatform.instance = PointerLockWeb();
   }
 
-  bool _isInitialized = false;
+  bool _initialized = false;
+
+  @override
+  bool get isSupported {
+    final request =
+        web.document.body?.getProperty<JSAny?>('requestPointerLock'.toJS);
+    return request != null && request.isA<JSFunction>();
+  }
 
   @override
   Future<void> ensureInitialized() async {
-    if (!_isInitialized) {
-      _isInitialized = true;
-      _GlobalPointerHandlers.initialize();
-    }
+    _GlobalPointerHandlers.instance;
+    _initialized = true;
   }
 
   @override
@@ -67,128 +51,121 @@ class PointerLockWeb extends PointerLockPlatform {
     required PointerLockWindowsMode windowsMode,
     required PointerLockCursor cursor,
     required bool unlockOnPointerUp,
+    void Function()? onLock,
   }) {
-    if (!_isInitialized) {
-      throw Exception(
-          'PointerLockWeb: Not initialized. pointerLock.ensureInitialized()'
-          ' must be called in your main function before runApp().');
+    if (!_initialized) {
+      throw StateError(
+          'Call pointerLock.ensureInitialized() before creating a session.');
     }
+    if (!isSupported) throw UnsupportedError('Pointer lock is unavailable.');
 
-    final controller = StreamController<PointerLockMoveEvent>();
     final document = web.document;
-    final body = document.body;
-    StreamSubscription? mouseMoveSubscription;
-    StreamSubscription? mouseUpSubscription;
-    StreamSubscription? pointerLockChangeSubscription;
+    final body = document.body!;
+    final controller = StreamController<PointerLockMoveEvent>();
+    final subscriptions = <StreamSubscription>[];
+    StreamSubscription? lockChanges;
+    StreamSubscription? lockErrors;
+    var active = true;
+    var pending = true;
+    var locked = false;
 
-    // Add a flag to track if we've successfully locked
-    var hasLockedSuccessfully = false;
-    Timer? lockCheckTimer;
-
-    void cleanup() {
-      mouseMoveSubscription?.cancel();
-      mouseUpSubscription?.cancel();
-      pointerLockChangeSubscription?.cancel();
-      lockCheckTimer?.cancel();
-      controller.close();
+    void stopWatchingLock() {
+      unawaited(lockChanges?.cancel());
+      unawaited(lockErrors?.cancel());
     }
 
-    void unlock() {
-      try {
-        if (document.pointerLockElement == body) {
-          document.exitPointerLock();
-        }
-      } catch (e) {
-        // Ignore exit errors
+    void exitLock() {
+      if (document.pointerLockElement == body) document.exitPointerLock();
+    }
+
+    void finish([Object? error, StackTrace? stack]) {
+      if (!active) return;
+      active = false;
+      exitLock();
+      for (final subscription in subscriptions) {
+        unawaited(subscription.cancel());
       }
-      cleanup();
+      // A request cannot be canceled. Keep watching until it settles so that
+      // a late grant after pointer-up or disposal is immediately released.
+      if (!pending) stopWatchingLock();
+      if (error != null) controller.addError(error, stack);
+      unawaited(controller.close());
     }
+
+    lockChanges = web.EventStreamProviders.pointerLockChangeEvent
+        .forTarget(document)
+        .listen((_) {
+      if (document.pointerLockElement == body) {
+        pending = false;
+        if (!active) {
+          exitLock();
+          stopWatchingLock();
+        } else if (!locked) {
+          locked = true;
+          onLock?.call();
+        }
+      } else if (locked) {
+        finish();
+      }
+    });
+    lockErrors = web.EventStreamProviders.pointerLockErrorEvent
+        .forTarget(document)
+        .listen((_) {
+      pending = false;
+      finish(StateError('The browser denied pointer lock.'));
+      if (!active) stopWatchingLock();
+    });
+
+    subscriptions
+        .add(_GlobalPointerHandlers.instance._moves.stream.listen((event) {
+      if (active && locked && event.pointerType == 'mouse') {
+        controller.add(PointerLockMoveEvent(
+            delta: Offset(
+                event.movementX.toDouble(), event.movementY.toDouble())));
+      }
+    }));
+    if (unlockOnPointerUp) {
+      subscriptions
+          .add(_GlobalPointerHandlers.instance._ups.stream.listen((event) {
+        if (event.pointerType == 'mouse' && event.button == 0) finish();
+      }));
+    }
+    subscriptions.add(web.EventStreamProviders.blurEvent
+        .forTarget(web.window)
+        .listen((_) => finish()));
 
     Future<void> requestLock() async {
       try {
-        body?.requestPointerLock();
-      } catch (e) {
-        controller.addError(Exception(
-            'Failed to lock pointer. This can happen if you try to lock too quickly after unlocking. '
-            'Please try again in a moment.'));
-        unlock();
-      }
-    }
-
-    // Check if lock was successful
-    lockCheckTimer = Timer(const Duration(milliseconds: 100), () {
-      if (!hasLockedSuccessfully && !controller.isClosed) {
-        controller
-            .addError(Exception('Failed to lock pointer. This can happen if:\n'
-                '1. The browser denied the request\n'
-                '2. You tried to lock too quickly after unlocking\n'
-                '3. The page doesn\'t have focus'));
-        unlock();
-      }
-    });
-
-    pointerLockChangeSubscription = web
-        .EventStreamProviders.pointerLockChangeEvent
-        .forTarget(document)
-        .listen((event) {
-      if (document.pointerLockElement == body) {
-        hasLockedSuccessfully = true;
-        lockCheckTimer?.cancel();
-      }
-      if (document.pointerLockElement == null) {
-        unlock();
-      }
-    });
-
-    // Handle mouse movement
-    mouseMoveSubscription =
-        _GlobalPointerHandlers.instance.onPointerMove.listen((event) {
-      if (document.pointerLockElement == body) {
-        final mouseEvent = event;
-        controller.add(
-          PointerLockMoveEvent(
-            delta: Offset(
-              mouseEvent.movementX.toDouble(),
-              mouseEvent.movementY.toDouble(),
-            ),
-          ),
-        );
-      }
-    });
-
-    // Handle mouse up if unlockOnPointerUp is true
-    if (unlockOnPointerUp) {
-      mouseUpSubscription =
-          _GlobalPointerHandlers.instance.onPointerUp.listen((event) {
-        if (document.pointerLockElement == body) {
-          unlock();
+        // Older implementations return undefined and report completion solely
+        // through events. Newer implementations also return a promise.
+        final result = body.requestPointerLock();
+        if (!result.isUndefinedOrNull && result.isA<JSPromise>()) {
+          await result.toDart;
+          pending = false;
+          if (!active) {
+            exitLock();
+            stopWatchingLock();
+          }
         }
-      });
+      } catch (error, stack) {
+        pending = false;
+        finish(error, stack);
+        stopWatchingLock();
+      }
     }
 
-    // Initial lock request
-    requestLock();
-
-    controller.onCancel = unlock;
-
+    controller.onListen = requestLock;
+    controller.onCancel = finish;
     return controller.stream;
   }
 
   @override
-  Future<void> hidePointer() async {
-    // Not supported on web
-  }
+  Future<void> hidePointer() async {}
 
   @override
-  Future<void> showPointer() async {
-    // Not supported on web
-  }
+  Future<void> showPointer() async {}
 
   @override
-  Future<Offset> pointerPositionOnScreen() async {
-    return Offset(
-      web.window.screenX.toDouble(),
-      web.window.screenY.toDouble(),
-    );
-  }
+  Future<Offset> pointerPositionOnScreen() async =>
+      Offset(web.window.screenX.toDouble(), web.window.screenY.toDouble());
 }
